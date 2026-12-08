@@ -48,6 +48,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 
 # Importable both as a module (tests, PYTHONPATH=skill-root) and as a plain
@@ -301,9 +302,17 @@ def _step_2b(state):
 
 
 def _step_3(state):
-    """Step 3: per-job results from the current gangway batch."""
-    batch = _current_batch(state, "gangway")
-    if not batch:
+    """Step 3: per-job results — the LATEST execution of every job the run
+    triggered, across all gangway batches. Rendering only the current
+    batch would drop jobs whose latest trigger lives in an earlier batch
+    (a re-trigger appends a new batch holding just the re-fired job), so
+    the table would show one job while the Failures section covers them
+    all. Every job the run touched gets its deck row."""
+    latest = {}
+    for batch in state.get("gangway") or []:
+        for entry in batch:
+            latest[entry.get("job") or "?"] = entry
+    if not latest:
         return []
     lines = [
         "## Step 3: CI jobs",
@@ -311,8 +320,8 @@ def _step_3(state):
         "| Job | Execution | Status | Complete | Deck |",
         "|---|---|---|---|---|",
     ]
-    for entry in batch:
-        fields = {k: entry.get(k) for k in GANGWAY_FIELDS}
+    for job in sorted(latest):
+        fields = {k: latest[job].get(k) for k in GANGWAY_FIELDS}
         lines.append(
             "| %s | %s | %s | %s | %s |"
             % (
@@ -328,28 +337,57 @@ def _step_3(state):
 
 
 def _failures_section(inventories):
-    """Failure counts + per-case refs from the collected inventories."""
+    """Failure counts + per-case refs, summarized PER JOB.
+
+    A re-triggered job collects one inventory per attempt (per build); the
+    deck page shows the job's LATEST run, so the report does too. Each job
+    renders its latest attempt's failures; earlier attempts appear only as
+    superseded notes and never inflate the totals — the per-job failure
+    count must match the job's UI page.
+    """
     if not inventories:
         return []
-    total = sum(i.get("total") or len(i.get("cases") or []) for i in inventories)
-    lines = [
-        "## Failures",
-        "",
-        "%d failure(s) across %d collected run(s):" % (total, len(inventories)),
-    ]
-    for inventory in inventories:
+    by_job = {}
+    for inventory in inventories:  # load_inventories sorts by build id
+        by_job.setdefault(inventory.get("job") or "?", []).append(inventory)
+    latest = [attempts[-1] for attempts in by_job.values()]
+    total = sum(i.get("total") or len(i.get("cases") or []) for i in latest)
+    superseded = sum(len(attempts) - 1 for attempts in by_job.values())
+    header = "%d failure(s) across %d job(s) (latest attempt per job)" % (
+        total, len(by_job))
+    if superseded:
+        header += "; %d earlier attempt(s) superseded" % superseded
+    lines = ["## Failures", "", header]
+    for job, attempts in by_job.items():
+        inventory = attempts[-1]
         cases = inventory.get("cases") or []
         lines.append(
             "- %s build %s (result=%s): %d failure(s) across %d suite(s)"
             % (
-                inventory.get("job") or "?",
+                job,
                 inventory.get("build") or "?",
                 inventory.get("result") or "unknown",
                 len(cases),
                 len({c.get("suite") for c in cases}),
             )
         )
-        for case in cases:
+        for earlier in attempts[:-1]:
+            lines.append(
+                "  (superseded attempt %s: result=%s, %d failure(s);"
+                " evidence under failures/%s/)"
+                % (
+                    earlier.get("build") or "?",
+                    earlier.get("result") or "unknown",
+                    len(earlier.get("cases") or []),
+                    earlier.get("build") or "?",
+                )
+            )
+        for case in sorted(
+            cases,
+            key=lambda c: (0, int(str(c.get("id"))))
+            if str(c.get("id") or "").isdigit()
+            else (1, str(c.get("id") or "")),
+        ):
             label = classify(case, "").get("label") or "unclassified"
             build = inventory.get("build") or "?"
             evidence = case.get("evidence_file")
@@ -514,6 +552,68 @@ def _root_causes(state):
     return lines
 
 
+def _job_label(job):
+    """Short label for a prow job name: OCP version + cloud/arch fragment,
+    e.g. '4.20-arm64-stable/azure-ipi-arm'. Falls back to the full name."""
+    m = re.search(r"release-(\d+\.\d+(?:-\w+)?)", job or "")
+    ocp = m.group(1) if m else None
+    m = re.search(r"-([a-z]+-ipi-[a-z0-9]+)-", job or "")
+    cloud = m.group(1) if m else None
+    if ocp and cloud:
+        return "%s/%s" % (ocp, cloud)
+    return job or "?"
+
+
+def _cross_job_section(inventories):
+    """Cases failing in MORE THAN ONE job (latest attempt per job).
+
+    A case failing across different jobs — different clusters, clouds, and
+    OCP versions — is a candidate for a shared cause: a test-implementation
+    issue or a genuine product regression, rather than job-specific
+    environment noise. This section surfaces them for that judgment; it is
+    evidence, not a verdict."""
+    if not inventories:
+        return []
+    by_job = {}
+    for inventory in inventories:  # load_inventories sorts by build id
+        by_job.setdefault(inventory.get("job") or "?", []).append(inventory)
+    where = {}  # case key -> {"case":…, "jobs": [labels]}
+    for job, attempts in by_job.items():
+        label = _job_label(job)
+        for case in attempts[-1].get("cases") or []:
+            key = str(case.get("id") or case.get("name") or "?")
+            entry = where.setdefault(
+                key, {"case": case, "jobs": []})
+            if label not in entry["jobs"]:
+                entry["jobs"].append(label)
+    shared = [
+        (key, e) for key, e in where.items() if len(e["jobs"]) > 1
+    ]
+    shared.sort(
+        key=lambda ke: (-len(ke[1]["jobs"]),
+                        int(ke[0]) if ke[0].isdigit() else ke[0])
+    )
+    if not shared:
+        return []
+    lines = [
+        "## Cross-job failures",
+        "",
+        "%d case(s) failed in more than one job — candidates for a shared"
+        " cause (test implementation or product), not job-specific"
+        " environment noise:" % len(shared),
+        "",
+    ]
+    for key, entry in shared:
+        case = entry["case"]
+        lines.append(
+            "- %s (%d job(s): %s) — %s"
+            % (key, len(entry["jobs"]),
+               ", ".join(entry["jobs"]), case.get("name") or "?")
+        )
+    lines.append("")
+    return lines
+
+
 def render_report(state, inventories=None, date=None):
     """Render the findings report for ``state`` at whatever phase it is in.
 
@@ -534,6 +634,7 @@ def render_report(state, inventories=None, date=None):
     lines.extend(_step_2b(state))
     lines.extend(_step_3(state))
     lines.extend(_failures_section(inventories))
+    lines.extend(_cross_job_section(inventories))
     lines.extend(_gate_decisions(state))
     lines.extend(_outstanding(state, inventories))
     lines.extend(_root_causes(state))

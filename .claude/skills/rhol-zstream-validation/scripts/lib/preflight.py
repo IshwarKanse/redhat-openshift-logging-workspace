@@ -85,13 +85,12 @@ REMEDIATIONS = {
         "— re-login is the one mid-flow auth gate)"
     ),
     "gangway": (
-        "gangway token: missing or rejected — put the token in a file and "
-        "set GANGWAY_API_TOKEN_FILE to its path (or set GANGWAY_API_TOKEN). "
-        "To obtain it, follow Step 3 of the Z-stream QE Testing doc: "
-        "https://docs.google.com/document/d/1FZarTnPa2rqxzGzPtkfOskmYn9pH4_7dGEPP4FH1DtI "
-        "(SSO into the CI console, copy the login command, oc login with it, "
-        "then extract the token; the doc lists a fallback if the extract "
-        "is Forbidden for your identity)"
+        "gangway token: missing or rejected — log in to the CI cluster "
+        "(oc login https://api.ci.l2s4.p1.openshiftapps.com:6443 --web), "
+        "then set GANGWAY_API_TOKEN to the output of oc whoami -t, or put "
+        "that token in a file and set GANGWAY_API_TOKEN_FILE to its path. "
+        "It is your own CI token: any SSO user can trigger jobs, and it "
+        "expires with the login"
     ),
     "cluster": (
         "test cluster: not reachable with the given kubeconfig — provide a "

@@ -79,26 +79,29 @@ plain `oc run` pod.
 | FBC discovery (phase 2) | Konflux `oc login` | read-only tenant `art-logging-tenant`; expires same-day — re-check on resume |
 | Catalog comparison + maxOSV (phases 3–4) | `podman login registry.redhat.io` | prod index; the staging FBC on quay.io pulls anonymously |
 | Deploy (phase 5) | cluster kubeconfig + stage registry creds in the cluster pull secret | `oc registry login --registry registry.stage.redhat.io` merges them |
-| CI trigger + poll (phase 6) | gangway token (`$GANGWAY_API_TOKEN[_FILE]`) | never echoed; obtained per Step 3 of the [Z-stream QE Testing doc](https://docs.google.com/document/d/1FZarTnPa2rqxzGzPtkfOskmYn9pH4_7dGEPP4FH1DtI) — see below |
+| CI trigger + poll (phase 6) | gangway token (`$GANGWAY_API_TOKEN[_FILE]`) | never echoed; your CI-cluster `oc whoami -t` — see below |
 | Collect (phase 7) | CI-cluster `oc login` (api.ci.l2s4.p1) | token expires — the one mid-flow re-check |
 | Repro (phase 8) | cluster kubeconfig + cloud creds | GCP SA validated (needs `gcloud auth login` / an active gcloud config); AWS/Azure user-provided |
 
-The gangway token is the one credential with no login command. Obtain it
-per **Step 3** ("To get the token") of the [Z-stream QE Testing
-doc](https://docs.google.com/document/d/1FZarTnPa2rqxzGzPtkfOskmYn9pH4_7dGEPP4FH1DtI):
+The gangway token is the user's own CI-cluster login token — the same
+login the collect phase uses. Any SSO user can trigger jobs with it, so the
+shared `ocp-qe-logging-team` secret (retired in the Nov 2026 gangway token
+rotation) is not needed
+([CI docs](https://docs.ci.openshift.org/how-tos/triggering-prowjobs-via-rest/)).
+Step 3 of the [Z-stream QE Testing
+doc](https://docs.google.com/document/d/1FZarTnPa2rqxzGzPtkfOskmYn9pH4_7dGEPP4FH1DtI)
+has the same steps:
 
-1. Sign in with SSO on the CI console
-   (`https://console-openshift-console.apps.ci.l2s4.p1.openshiftapps.com/`).
-2. Copy the login command (under your name, top right) and `oc login` with
-   it — this session is what carries the identity the secret read needs; a
-   plain `oc login --web` observed Forbidden on `oc -n ocp-qe-logging-team
-   extract secret/api-token-secret` (2026-11-13 run, V4).
-3. Extract the token from that secret and put it in a file; point
-   `$GANGWAY_API_TOKEN_FILE` at the file (both gangway scripts read it,
-   whitespace-trimmed).
-4. If the extract is still Forbidden for your identity, the doc's Step 3
-   lists a fallback (prow token on the corporate privatebin) — the token
-   material itself never enters the skill, the state, or the transcript.
+1. `oc login --web https://api.ci.l2s4.p1.openshiftapps.com:6443` (or the
+   CI console's "Copy login command").
+2. Export `GANGWAY_API_TOKEN="$(oc whoami -t)"`, or write it to a file
+   outside the repo (`(umask 077; oc whoami -t > <file>)`) and point
+   `$GANGWAY_API_TOKEN_FILE` at it (both gangway scripts read it,
+   whitespace-trimmed). Add the CI cluster's `--context` to `oc whoami -t`
+   when it is not the current context.
+3. The token expires with the login: when preflight or a gangway call
+   reports it rejected (401/403), log in again and refresh it. The token
+   itself never enters the skill, the state, or the transcript.
 
 ## End-to-end dry-run on 6.2.14 (user-owned procedure)
 

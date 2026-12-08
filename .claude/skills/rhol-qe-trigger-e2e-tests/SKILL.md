@@ -45,17 +45,21 @@ the job names are unknown for that stream — do not guess or construct job name
 ## Prerequisites
 
 - `oc` — authenticated (or authable) against the CI cluster
-  `api.ci.l2s4.p1.openshiftapps.com`
+  `api.ci.l2s4.p1.openshiftapps.com` as the user's own Red Hat SSO identity. Any SSO
+  user can trigger jobs through gangway with their own token; no shared secret or
+  group membership is needed
+  ([CI docs](https://docs.ci.openshift.org/how-tos/triggering-prowjobs-via-rest/)).
 - `curl`, `jq`
-- cluster-reader-ish access to the `ocp-qe-logging-team` namespace (to extract
-  `secret/api-token-secret`)
+- Test Platform is moving gangway from app.ci to core-ci on 2026-12-11. If the CI
+  login or the gangway URL below stops working after that date, check the
+  #announce-testplatform channel for the new endpoints; do not guess them.
 
 ## Instructions
 
-### Step 0 — Determine the GANGWAY token
+### Step 0 — Find a working CI login
 
 All console/SSO steps from the manual procedure are replaced by this step. Try every
-CLI avenue to obtain a working token yourself before asking the user for anything.
+CLI avenue to find a working login yourself before asking the user for anything.
 
 1. Try the current `oc` login:
    ```sh
@@ -63,37 +67,44 @@ CLI avenue to obtain a working token yourself before asking the user for anythin
    ```
    If the server is `https://api.ci.l2s4.p1.openshiftapps.com:6443` and `oc whoami`
    succeeds, use it as-is.
-2. If logged into a different cluster or not logged in, look for a CI kubeconfig the
-   user may already have — check `~/.kube/` for config files whose `server:` points at
-   `api.ci.l2s4.p1.openshiftapps.com` (e.g. `grep -l "ci.l2s4.p1" ~/.kube/*`), and
-   known workspace files like `art.kubeconfig`. For each candidate, try:
+2. If logged into a different cluster or not logged in, look for a CI login the user
+   may already have: a kubeconfig context for the CI cluster
+   (`oc config get-contexts -o name | grep api-ci-l2s4`), or a kubeconfig file whose
+   `server:` points at `api.ci.l2s4.p1.openshiftapps.com` (e.g.
+   `grep -l "ci.l2s4.p1" ~/.kube/*`, and known workspace files like `art.kubeconfig`).
+   For each candidate, try:
    ```sh
-   KUBECONFIG=<path> oc whoami
+   oc --context <context> whoami      # or: KUBECONFIG=<path> oc whoami
    ```
-3. With whichever credential works, attempt to extract the GANGWAY token (Step 1
-   below). Extraction counts as part of "determining the token" — a login that cannot
-   read `secret/api-token-secret` is not a working credential; keep trying other
-   candidates.
-4. Only if no candidate yields both a valid login and a successful token extraction —
-   or extraction fails with an auth/forbidden error — ask the user to log in
-   themselves in this session:
-   > Please type `! oc login https://api.ci.l2s4.p1.openshiftapps.com:6443 --token=<your-ci-token>`
-   > (token from your SSO "Copy login command" on the CI console — the one manual step
-   > that has no CLI-only source).
-   Then redo Step 1. Do not attempt to guess or reuse tokens found elsewhere on disk.
+   A candidate works if `oc whoami` prints a user. Use the same `--context` or
+   `KUBECONFIG` in Step 1.
+3. Only if no candidate works (CI login tokens expire, so an old login often fails
+   with `Unauthorized`), ask the user to log in themselves in this session:
+   > Please type `! oc login --web https://api.ci.l2s4.p1.openshiftapps.com:6443`
+   > (it opens your browser for Red Hat SSO — the one manual step that has no
+   > CLI-only source).
+   Then redo item 1. Do not attempt to guess or reuse tokens found elsewhere on disk.
 
-### Step 1 — Extract the GANGWAY token
+### Step 1 — Get the GANGWAY token
+
+The token is the user's own CI login token:
 
 ```sh
-GANGWAY_API_TOKEN=$(oc -n ocp-qe-logging-team extract secret/api-token-secret --to=- 2>/dev/null)
+GANGWAY_API_TOKEN=$(oc whoami -t)   # with the --context or KUBECONFIG from Step 0
 ```
 
-- The `--to=-` form prints the secret value to stdout with no files written.
-- If extraction fails (forbidden/not found) with every candidate credential, fall back
-  to asking the user for a login (Step 0, item 4). As a secondary fallback, the user
-  may instead supply the prow token documented by QE (the "prow token" note in the
-  manual procedure) — ask them where to find it rather than guessing a location.
 - Verify it is non-empty before continuing; abort with a clear message if it is.
+- Check that gangway accepts it before the first trigger. This lookup is read-only:
+  it asks for an execution ID that does not exist, so no job starts.
+  ```sh
+  curl -sS -o /dev/null -D - \
+    -H "Authorization: Bearer ${GANGWAY_API_TOKEN}" \
+    "https://gangway-ci.apps.ci.l2s4.p1.openshiftapps.com/v1/executions/00000000-0000-0000-0000-000000000000" \
+    | grep -i -E '^(HTTP|grpc-message)'
+  ```
+  A `grpc-message: ... not found` header means gangway accepted the token. HTTP 403
+  with no `grpc-message` (the body is an HTML "Log In" page) means it did not: redo
+  Step 0, item 3.
 
 ### Step 2 — Trigger the jobs
 
@@ -110,7 +121,8 @@ curl -sS -X POST \
 - Trigger jobs one at a time and record each response (job_id, job_url).
 - Run these from a single shell session so `GANGWAY_API_TOKEN` stays in scope; re-run
   Step 1 if the session was reset.
-- If a POST returns an auth error, the token is stale/expired — redo Steps 0–1.
+- If a POST returns HTTP 403 with an HTML "Log In" page, the token has expired — redo
+  Steps 0–1.
 - On other failures that look like infra or cluster-provisioning problems (5xx,
   timeouts), retry the POST once for that job. If it fails again, report it and move
   on to the other jobs — one failed trigger does not block the rest.
@@ -178,8 +190,12 @@ payload fields — the API will ignore or reject them.
 
 - **Using the console** — the manual procedure's SSO/clipboard steps exist only as
   background; this skill is CLI-only.
-- **Writing the token to a file** — `oc extract secret/... --to=-` prints to stdout;
-  never use `--to=<dir>`, and never echo the token into a report.
+- **Writing the token to a file** — keep `$(oc whoami -t)` in a shell variable; never
+  write it to a file or echo it into a report.
+- **Using the shared service-account token** — `oc -n ocp-qe-logging-team extract
+  secret/api-token-secret` is Forbidden: that secret was retired in the Nov 2026
+  gangway token rotation, and its replacement is readable only by the
+  `ocp-qe-logging-team` Rover group. The user's own token is all gangway needs.
 - **Retrying non-infra failures** — only infra/provisioning-looking failures warrant a
   re-trigger; auth errors mean the token is stale, and 4xx validation errors mean the
   job name is wrong (check the table).

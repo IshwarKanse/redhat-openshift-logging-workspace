@@ -101,8 +101,9 @@ fi
 if [ -z "$token" ]; then
     cat >&2 <<'EOF'
 gangway_trigger.sh: no gangway token.
-Set GANGWAY_API_TOKEN to the service-account JWT, or GANGWAY_API_TOKEN_FILE
-to the path of a file containing it.
+Set GANGWAY_API_TOKEN to your CI-cluster token (oc whoami -t, after
+oc login https://api.ci.l2s4.p1.openshiftapps.com:6443 --web), or
+GANGWAY_API_TOKEN_FILE to the path of a file containing it.
 EOF
     exit 1
 fi

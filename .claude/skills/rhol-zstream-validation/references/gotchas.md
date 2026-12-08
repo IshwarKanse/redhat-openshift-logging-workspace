@@ -39,8 +39,12 @@ which avoid tag listing entirely.
 
 ## Gangway API quirks
 
-Endpoint `gangway-ci.apps.ci.l2s4.p1.openshiftapps.com/v1/executions`,
-Bearer service-account JWT:
+Endpoint `gangway-ci.apps.ci.l2s4.p1.openshiftapps.com/v1/executions`, with
+the user's own CI-cluster token (`oc whoami -t`) as the Bearer token — any
+SSO user may trigger jobs, so no shared service-account token is needed.
+Test Platform moves gangway to core-ci on 2026-12-11; if this endpoint
+stops answering after that date, check the #announce-testplatform channel
+for the new one rather than guessing. Quirks:
 
 - **`job_url` is empty in the POST response.** Poll
   `GET /v1/executions/<id>` ~15 s later to obtain it.
